@@ -24,37 +24,38 @@ discovery for regions not yet in the database.
 - `DATABASE_URL` — Postgres connection string (see database note below)
 - `ANTHROPIC_API_KEY` — required for `POST /api/cameras/scan` (AI discovery)
 
-## Database — IMPORTANT (shared project, isolated schema)
+## Database — IMPORTANT (shared project, isolated schema + role)
 
 This app does **not** have its own Supabase project yet (the account was at its
 free-project limit). To avoid mixing data, its tables live in a **dedicated
-Postgres schema, not `public`**:
+Postgres schema, not `public`**, and it connects with its **own database role**:
 
 - **Supabase project:** `been` (ref `mjkimkaggayvovwscrqi`, org AlignMoney, `us-east-1`) — shared with an unrelated app whose tables are in `public`.
 - **Schema:** `traffic_camera_alert` — contains `cameras` and `scanned_regions`.
+- **Role:** `tca_app` — a least-privilege login role that can only touch the
+  `traffic_camera_alert` schema (it has no access to `been`'s `public` tables).
+  Its password lives only in the Vercel `DATABASE_URL` env var, never in the repo.
 - The app code uses **unqualified** table names (`cameras`, `scanned_regions`).
-  Schema resolution is handled **server-side**, so no code is coupled to the
-  schema name and `DATABASE_URL` stays a plain connection string:
-
-  ```
-  DATABASE_URL=postgresql://postgres.<ref>:<password>@<pooler-host>:6543/postgres
-  ```
-
-  Use the plain **Transaction pooler** string from the Supabase dashboard
-  (Project `been` -> Connect) with no query suffix.
-
-- The schema is placed on the search path by a **role default** on `been`:
+  Resolution is handled **server-side** by a role default, so no code is coupled
+  to the schema name:
 
   ```sql
-  ALTER ROLE postgres SET search_path = "$user", public, extensions, traffic_camera_alert;
+  ALTER ROLE tca_app SET search_path = traffic_camera_alert;
   ```
 
   Postgres applies this at connection start, so it survives the transaction
   pooler (port 6543). Do **not** rely on a client-side
   `?options=-c search_path=...` on the transaction pooler — session settings are
   not reliably preserved there, so queries can silently hit `public` instead.
-  `public`/`extensions` stay first in the path, so `been`'s own resolution is
-  unchanged (the two apps' table names are disjoint).
+
+- `DATABASE_URL` is the **Transaction pooler** string (Supabase dashboard ->
+  Project `been` -> Connect), but with the `tca_app` role instead of `postgres`:
+
+  ```
+  DATABASE_URL=postgresql://tca_app.<ref>:<password>@<pooler-host>:6543/postgres
+  ```
+
+  `been`'s own `postgres` role and data are left untouched.
 
 ### When Supabase is upgraded — split into its own project
 
@@ -65,10 +66,10 @@ Because the code is schema-agnostic, separation needs **no code change**:
    into the new project's `public` schema (strip the schema qualifier), or
    re-run `pnpm db:migrate` + `pnpm db:seed` against the new project.
 3. Point `DATABASE_URL` at the new project's pooler URL (tables now live in
-   `public`, so the default search path already resolves them).
-4. On `been`, revert the role default and drop the schema:
-   `ALTER ROLE postgres SET search_path = "$user", public, extensions;`
-   then `DROP SCHEMA traffic_camera_alert CASCADE;` once verified.
+   `public`, so the default search path resolves them; use the new project's
+   `postgres` user, or create a scoped role again).
+4. On `been`, clean up once verified: `DROP ROLE tca_app;` and
+   `DROP SCHEMA traffic_camera_alert CASCADE;`.
 
 Do **not** add this app's tables to `been`'s `public` schema.
 
