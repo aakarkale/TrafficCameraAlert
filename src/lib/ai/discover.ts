@@ -17,8 +17,14 @@ const MODEL = "claude-opus-4-8";
  * Hard ceiling on the model call so discovery finishes (or fails cleanly) well
  * inside the serverless function's budget instead of being killed mid-run and
  * leaving the region marked "scanned" with nothing inserted.
+ *
+ * Web-grounded discovery does several web_search round-trips plus reasoning, so
+ * it routinely runs past a minute. The route's `maxDuration` is 300s; we cap the
+ * model call at 240s to leave ~60s for the post-call dedup + DB inserts. If the
+ * call does hit this ceiling, the SDK aborts it and we fail cleanly (releasing
+ * the region claim) rather than getting hard-killed by the function timeout.
  */
-const REQUEST_TIMEOUT_MS = 55_000;
+const REQUEST_TIMEOUT_MS = 240_000;
 
 const rawResponseSchema = z.object({ cameras: z.array(z.unknown()) });
 
