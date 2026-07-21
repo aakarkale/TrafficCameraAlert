@@ -12,6 +12,8 @@ function getClient(): Anthropic {
   return client;
 }
 
+const MODEL = "claude-opus-4-8";
+
 /** JSON schema for the structured-output response (types only — Zod does range checks). */
 const SCAN_OUTPUT_SCHEMA = {
   type: "object",
@@ -50,41 +52,104 @@ const SCAN_OUTPUT_SCHEMA = {
 
 const rawResponseSchema = z.object({ cameras: z.array(z.unknown()) });
 
+/** Return the last text block's text from a response's content blocks. */
+function lastText(content: Anthropic.Messages.ContentBlock[]): string | undefined {
+  let text: string | undefined;
+  for (const block of content) {
+    if (block.type === "text") text = block.text;
+  }
+  return text;
+}
+
 /**
- * Ask Claude for documented automated traffic-enforcement cameras near a
- * point. Returns only entries that pass Zod validation; an empty array means
- * the model knew of no verifiable cameras in the region (or declined).
+ * Step 1 — research current, documented cameras with live web search.
+ *
+ * The model is grounded in official/government sources at request time instead
+ * of relying on training-cutoff recall, so it can surface recent installations
+ * (e.g. California AB 645 speed-safety cameras) that memory alone misses. This
+ * call deliberately does NOT use structured output: web search attaches source
+ * citations, which are incompatible with `output_config.format`. It returns
+ * free-form research notes that step 2 turns into structured records.
  */
-export async function discoverCameras(
+async function researchCameras(
+  anthropic: Anthropic,
   lat: number,
   lng: number,
   radiusMiles: number,
-): Promise<DiscoveredCamera[]> {
-  const anthropic = getClient();
+): Promise<string | null> {
+  const messages: Anthropic.Messages.MessageParam[] = [
+    {
+      role: "user",
+      content: [
+        `Research automated traffic-enforcement cameras (fixed red-light cameras and fixed speed / speed-safety cameras) within roughly ${radiusMiles} miles of latitude ${lat}, longitude ${lng} in the United States.`,
+        "",
+        "Use web search to consult authoritative, current sources — city and state DOT / police pages, official speed-safety-camera program pages (including California AB 645 pilot cities such as San Francisco, San José, and Oakland), and reputable local reporting. Prioritize the most recent information; camera programs change and new ones launch.",
+        "",
+        "For each documented camera or camera location you are confident is real and currently operating, write one line with: city, state, type (red-light or speed), the intersection or road segment, and its approximate latitude/longitude. Note the operating program or approach direction when known.",
+        "",
+        "Rules:",
+        "- Only include fixed automated enforcement cameras — NOT mobile speed vans, discontinued programs, license-plate readers, toll gantries, or general traffic/CCTV monitoring cameras.",
+        "- Prefer breadth: cover every city in range that has a documented program.",
+        "- Do not invent locations or coordinates. If you cannot find documented cameras, say so.",
+      ].join("\n"),
+    },
+  ];
 
+  // Server-side web search runs automatically; we only resume on `pause_turn`
+  // (the server hit its per-turn tool-iteration cap and needs another request).
+  let response: Anthropic.Messages.Message | null = null;
+  for (let i = 0; i < 4; i++) {
+    response = await anthropic.messages.create({
+      model: MODEL,
+      max_tokens: 12000,
+      thinking: { type: "adaptive" },
+      output_config: { effort: "high" },
+      system:
+        "You are a traffic-safety data assistant. You catalog automated traffic-enforcement cameras (red-light and speed cameras) operated by US state and local governments, grounded in publicly documented, current enforcement programs.",
+      tools: [{ type: "web_search_20260209", name: "web_search", max_uses: 10 }],
+      messages,
+    });
+
+    if (response.stop_reason === "pause_turn") {
+      messages.push({ role: "assistant", content: response.content });
+      continue;
+    }
+    break;
+  }
+
+  if (!response || response.stop_reason === "refusal") {
+    return null;
+  }
+  return lastText(response.content) ?? null;
+}
+
+/**
+ * Step 2 — turn the free-form research notes into validated, structured camera
+ * records. No tools here, so structured output (`output_config.format`) is
+ * available to guarantee the response shape; Zod then does range validation.
+ */
+async function extractCameras(
+  anthropic: Anthropic,
+  research: string,
+  radiusMiles: number,
+): Promise<DiscoveredCamera[]> {
   const response = await anthropic.messages.create({
-    model: "claude-opus-4-8",
+    model: MODEL,
     max_tokens: 16000,
     thinking: { type: "adaptive" },
-    system:
-      "You are a traffic-safety data assistant. You catalog automated traffic-enforcement cameras (red-light cameras and speed cameras) operated by US state and local governments, based on publicly documented enforcement programs.",
     output_config: {
-      format: {
-        type: "json_schema",
-        schema: SCAN_OUTPUT_SCHEMA,
-      },
+      format: { type: "json_schema", schema: SCAN_OUTPUT_SCHEMA },
     },
+    system:
+      "You convert research notes about US automated traffic-enforcement cameras into structured records. Only include cameras clearly supported by the notes; never invent locations or coordinates. Coordinates must be accurate to the named intersection or road segment.",
     messages: [
       {
         role: "user",
         content: [
-          `List automated traffic-enforcement cameras within ${radiusMiles} miles of latitude ${lat}, longitude ${lng} in the United States.`,
+          `From the research notes below, extract every documented fixed red-light or speed camera into structured records. Return at most 40, prioritizing those closest to the center of the roughly ${radiusMiles}-mile search area.`,
           "",
-          "Rules:",
-          "- Include only real, publicly documented installations from government enforcement programs you are confident exist (fixed red-light or speed cameras — not mobile vans, not license-plate readers, not toll gantries).",
-          "- Coordinates should be accurate to the named intersection or road segment.",
-          "- If you are not confident any documented cameras exist in this area, return an empty cameras array. Never invent locations.",
-          "- Return at most 40 cameras, prioritizing those closest to the given point.",
+          "Research notes:",
+          research,
         ].join("\n"),
       },
     ],
@@ -94,18 +159,37 @@ export async function discoverCameras(
     return [];
   }
   if (response.stop_reason === "max_tokens") {
-    throw new Error("AI camera discovery response was truncated");
+    throw new Error("AI camera extraction response was truncated");
   }
 
-  const text = response.content.find((block) => block.type === "text")?.text;
+  const text = lastText(response.content);
   if (!text) {
     return [];
   }
 
   const parsed = rawResponseSchema.parse(JSON.parse(text));
-
   return parsed.cameras.flatMap((entry) => {
     const result = discoveredCameraSchema.safeParse(entry);
     return result.success ? [result.data] : [];
   });
+}
+
+/**
+ * Discover documented automated traffic-enforcement cameras near a point,
+ * grounded in live web search. Returns only entries that pass Zod validation;
+ * an empty array means no verifiable cameras were found (or the model declined).
+ */
+export async function discoverCameras(
+  lat: number,
+  lng: number,
+  radiusMiles: number,
+): Promise<DiscoveredCamera[]> {
+  const anthropic = getClient();
+
+  const research = await researchCameras(anthropic, lat, lng, radiusMiles);
+  if (!research) {
+    return [];
+  }
+
+  return extractCameras(anthropic, research, radiusMiles);
 }
