@@ -98,6 +98,8 @@ async function researchCameras(
   // Server-side web search runs automatically; we only resume on `pause_turn`
   // (the server hit its per-turn tool-iteration cap and needs another request).
   let response: Anthropic.Messages.Message | null = null;
+  let webSearchRequests = 0;
+  let toolResultBlocks = 0;
   for (let i = 0; i < 4; i++) {
     response = await anthropic.messages.create({
       model: MODEL,
@@ -110,6 +112,12 @@ async function researchCameras(
       messages,
     });
 
+    const usage = response.usage as { server_tool_use?: { web_search_requests?: number } };
+    webSearchRequests += usage.server_tool_use?.web_search_requests ?? 0;
+    toolResultBlocks += response.content.filter((b) =>
+      b.type.includes("web_search"),
+    ).length;
+
     if (response.stop_reason === "pause_turn") {
       messages.push({ role: "assistant", content: response.content });
       continue;
@@ -117,10 +125,22 @@ async function researchCameras(
     break;
   }
 
+  const text = response ? (lastText(response.content) ?? null) : null;
+  console.error(
+    "[discover] research:",
+    JSON.stringify({
+      stopReason: response?.stop_reason ?? null,
+      webSearchRequests,
+      webSearchBlocks: toolResultBlocks,
+      textChars: text?.length ?? 0,
+      textHead: text?.slice(0, 400) ?? null,
+    }),
+  );
+
   if (!response || response.stop_reason === "refusal") {
     return null;
   }
-  return lastText(response.content) ?? null;
+  return text;
 }
 
 /**
@@ -168,10 +188,20 @@ async function extractCameras(
   }
 
   const parsed = rawResponseSchema.parse(JSON.parse(text));
-  return parsed.cameras.flatMap((entry) => {
+  const valid = parsed.cameras.flatMap((entry) => {
     const result = discoveredCameraSchema.safeParse(entry);
     return result.success ? [result.data] : [];
   });
+  console.error(
+    "[discover] extract:",
+    JSON.stringify({
+      rawCount: parsed.cameras.length,
+      validCount: valid.length,
+      speed: valid.filter((c) => c.type === "speed").length,
+      redLight: valid.filter((c) => c.type === "red_light").length,
+    }),
+  );
+  return valid;
 }
 
 /**
