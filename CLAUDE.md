@@ -33,15 +33,28 @@ Postgres schema, not `public`**:
 - **Supabase project:** `been` (ref `mjkimkaggayvovwscrqi`, org AlignMoney, `us-east-1`) — shared with an unrelated app whose tables are in `public`.
 - **Schema:** `traffic_camera_alert` — contains `cameras` and `scanned_regions`.
 - The app code uses **unqualified** table names (`cameras`, `scanned_regions`).
-  The deployment points them at the schema by setting the search path in the
-  connection string, so no code is coupled to the schema name:
+  Schema resolution is handled **server-side**, so no code is coupled to the
+  schema name and `DATABASE_URL` stays a plain connection string:
 
   ```
-  DATABASE_URL=postgresql://postgres.<ref>:<password>@<pooler-host>:6543/postgres?options=-c%20search_path%3Dtraffic_camera_alert
+  DATABASE_URL=postgresql://postgres.<ref>:<password>@<pooler-host>:6543/postgres
   ```
 
-  Use the **Transaction pooler** string from the Supabase dashboard
-  (Project `been` → Connect) and append the `?options=...search_path...` suffix.
+  Use the plain **Transaction pooler** string from the Supabase dashboard
+  (Project `been` -> Connect) with no query suffix.
+
+- The schema is placed on the search path by a **role default** on `been`:
+
+  ```sql
+  ALTER ROLE postgres SET search_path = "$user", public, extensions, traffic_camera_alert;
+  ```
+
+  Postgres applies this at connection start, so it survives the transaction
+  pooler (port 6543). Do **not** rely on a client-side
+  `?options=-c search_path=...` on the transaction pooler — session settings are
+  not reliably preserved there, so queries can silently hit `public` instead.
+  `public`/`extensions` stay first in the path, so `been`'s own resolution is
+  unchanged (the two apps' table names are disjoint).
 
 ### When Supabase is upgraded — split into its own project
 
@@ -51,9 +64,11 @@ Because the code is schema-agnostic, separation needs **no code change**:
 2. Move the data: `pg_dump -n traffic_camera_alert` from `been`, then restore
    into the new project's `public` schema (strip the schema qualifier), or
    re-run `pnpm db:migrate` + `pnpm db:seed` against the new project.
-3. Point `DATABASE_URL` at the new project's pooler URL and **drop the
-   `?options=...search_path...` suffix** (tables now live in `public`).
-4. Drop `traffic_camera_alert` from `been` once verified.
+3. Point `DATABASE_URL` at the new project's pooler URL (tables now live in
+   `public`, so the default search path already resolves them).
+4. On `been`, revert the role default and drop the schema:
+   `ALTER ROLE postgres SET search_path = "$user", public, extensions;`
+   then `DROP SCHEMA traffic_camera_alert CASCADE;` once verified.
 
 Do **not** add this app's tables to `been`'s `public` schema.
 
